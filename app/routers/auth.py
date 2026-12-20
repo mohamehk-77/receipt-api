@@ -1,108 +1,51 @@
-"""Authentication routes for login and current user profile."""
+"""Login and current-user endpoints."""
 
-import json
+from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
-from pydantic import ValidationError
+from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi.security import OAuth2PasswordRequestForm
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.config import settings
-from app.deps import get_current_user, get_db
+from app.database import get_db
+from app.deps import get_current_user
 from app.models import ReceptionUser
-from app.schemas import LoginRequest, TokenResponse, UserOut
+from app.schemas import TokenResponse, UserRead
 from app.security import create_access_token, verify_password
 
 router = APIRouter(prefix="/auth", tags=["Auth"])
 
 
-async def _parse_login_credentials(request: Request) -> LoginRequest:
-    """Parse login credentials from either JSON or OAuth2 form-encoded request bodies."""
-    content_type = request.headers.get("content-type", "").lower()
-    if (
-        "application/x-www-form-urlencoded" in content_type
-        or "multipart/form-data" in content_type
-    ):
-        form = await request.form()
-        raw_payload = {
-            "username": str(form.get("username", "")),
-            "password": str(form.get("password", "")),
-        }
-    else:
-        try:
-            raw_payload = await request.json()
-        except (json.JSONDecodeError, ValueError) as exc:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                detail="Invalid JSON login payload",
-            ) from exc
-
-    try:
-        return LoginRequest.model_validate(raw_payload)
-    except ValidationError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-            detail=exc.errors(include_url=False),
-        ) from exc
-
-
-@router.post(
-    "/login",
-    response_model=TokenResponse,
-    openapi_extra={
-        "requestBody": {
-            "required": True,
-            "content": {
-                "application/json": {
-                    "schema": LoginRequest.model_json_schema(),
-                },
-                "application/x-www-form-urlencoded": {
-                    "schema": {
-                        "type": "object",
-                        "properties": {
-                            "username": {"type": "string"},
-                            "password": {"type": "string", "format": "password"},
-                        },
-                        "required": ["username", "password"],
-                    }
-                },
-            },
-        }
-    },
-)
-async def login(
-    request: Request,
-    db: Session = Depends(get_db),
+@router.post("/login", response_model=TokenResponse)
+def login(
+    form_data: Annotated[OAuth2PasswordRequestForm, Depends()],
+    db: Annotated[Session, Depends(get_db)],
 ) -> TokenResponse:
-    """Authenticate a staff user and return a signed Bearer JWT."""
-    credentials = await _parse_login_credentials(request)
+    """Exchange a username and password for a bearer access token."""
     user = db.scalar(
-        select(ReceptionUser).where(ReceptionUser.username == credentials.username)
+        select(ReceptionUser).where(ReceptionUser.username == form_data.username)
     )
-    if user is None or not verify_password(credentials.password, user.password_hash):
+    if user is None or not verify_password(form_data.password, user.password_hash):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid username or password",
+            detail="Incorrect username or password",
             headers={"WWW-Authenticate": "Bearer"},
         )
-    if user.is_active != 1:
+    if not user.is_active:
         raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="User account is inactive",
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Inactive user",
+            headers={"WWW-Authenticate": "Bearer"},
         )
-
-    token = create_access_token(subject=user.id, role=user.role)
     return TokenResponse(
-        access_token=token,
+        access_token=create_access_token(user.id),
         token_type="bearer",
-        expires_in=settings.ACCESS_TOKEN_EXPIRE_MINUTES * 60,
-        user=UserOut.model_validate(user),
     )
 
 
-@router.get("/me", response_model=UserOut)
-def read_current_user(
-    current_user: ReceptionUser = Depends(get_current_user),
-) -> UserOut:
-    """Return the authenticated user's profile."""
-    return UserOut.model_validate(current_user)
+@router.get("/me", response_model=UserRead)
+def read_me(
+    current_user: Annotated[ReceptionUser, Depends(get_current_user)],
+) -> ReceptionUser:
+    """Return the account behind the bearer token."""
+    return current_user

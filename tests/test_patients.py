@@ -1,74 +1,97 @@
-"""Tests for patient directory CRUD and search endpoints."""
+"""Phase 2 tests for patient registration and name search."""
 
 from fastapi.testclient import TestClient
 
 
-def test_patients_require_authentication(client: TestClient) -> None:
-    """Unauthenticated requests to /patients return 401."""
-    assert client.get("/patients").status_code == 401
-    assert client.post("/patients", json={"full_name": "أحمد علي"}).status_code == 401
-
-
-def test_patient_crud_and_search(
-    client: TestClient, reception_headers: dict[str, str]
+def test_any_authenticated_user_can_register_a_patient(
+    client: TestClient, reception_headers
 ) -> None:
-    """Staff can create, search by name or phone, retrieve, and update patients."""
-    p1 = client.post(
+    """Reception staff register patients without admin rights."""
+    response = client.post(
         "/patients",
+        json={"full_name": "أحمد علي", "phone": "01000000000", "age": 34},
         headers=reception_headers,
-        json={"full_name": "أحمد محمود", "phone": "01012345678", "age": 34},
     )
-    assert p1.status_code == 201
-    p1_data = p1.json()
-    assert p1_data["full_name"] == "أحمد محمود"
-    assert p1_data["age"] == 34
 
-    p2 = client.post(
-        "/patients",
-        headers=reception_headers,
-        json={"full_name": "فاطمة حسن", "phone": "01198765432", "age": 28},
+    assert response.status_code == 201
+    body = response.json()
+    assert body["full_name"] == "أحمد علي"
+    assert body["age"] == 34
+    assert body["id"] > 0
+
+
+def test_patient_requires_authentication(client: TestClient) -> None:
+    """Without a token, patient creation answers 401."""
+    response = client.post("/patients", json={"full_name": "No Token"})
+
+    assert response.status_code == 401
+
+
+def test_patient_name_is_required(client: TestClient, reception_headers) -> None:
+    """An empty name is rejected by validation."""
+    response = client.post(
+        "/patients", json={"full_name": ""}, headers=reception_headers
     )
-    assert p2.status_code == 201
 
-    by_name = client.get("/patients?q=فاطمة", headers=reception_headers)
-    assert by_name.status_code == 200
-    assert [p["id"] for p in by_name.json()] == [p2.json()["id"]]
-
-    by_phone = client.get("/patients?q=0101234", headers=reception_headers)
-    assert by_phone.status_code == 200
-    assert [p["id"] for p in by_phone.json()] == [p1_data["id"]]
-
-    patch_res = client.patch(
-        f"/patients/{p1_data['id']}",
-        headers=reception_headers,
-        json={"phone": "01000000000", "age": 35},
-    )
-    assert patch_res.status_code == 200
-    assert patch_res.json()["phone"] == "01000000000"
-    assert patch_res.json()["age"] == 35
-
-    get_res = client.get(f"/patients/{p1_data['id']}", headers=reception_headers)
-    assert get_res.status_code == 200
-    assert get_res.json()["age"] == 35
+    assert response.status_code == 422
 
 
-def test_patient_validation_and_not_found(
-    client: TestClient, reception_headers: dict[str, str]
+def test_search_matches_partial_name_case_insensitively(
+    client: TestClient, reception_headers
 ) -> None:
-    """Invalid age or blank name returns 422; unknown patient returns 404."""
-    bad_age = client.post(
-        "/patients",
-        headers=reception_headers,
-        json={"full_name": "مريض", "age": 150},
-    )
-    assert bad_age.status_code == 422
+    """A lowercase fragment finds a mixed-case name."""
+    for name in ["Ahmed Ali", "Ahmed Hassan", "Mona Samir"]:
+        client.post("/patients", json={"full_name": name}, headers=reception_headers)
 
-    blank_name = client.post(
-        "/patients",
-        headers=reception_headers,
-        json={"full_name": "   "},
-    )
-    assert blank_name.status_code == 422
+    response = client.get("/patients", params={"q": "ahmed"}, headers=reception_headers)
 
-    missing = client.get("/patients/99999", headers=reception_headers)
-    assert missing.status_code == 404
+    assert response.status_code == 200
+    body = response.json()
+    assert body["total"] == 2
+    assert [item["full_name"] for item in body["items"]] == ["Ahmed Ali", "Ahmed Hassan"]
+
+
+def test_search_is_literal_for_wildcards(client: TestClient, reception_headers) -> None:
+    """A percent sign in the search term is matched literally, not as a wildcard."""
+    client.post("/patients", json={"full_name": "Ali 100%"}, headers=reception_headers)
+    client.post("/patients", json={"full_name": "Ali 100x"}, headers=reception_headers)
+
+    response = client.get("/patients", params={"q": "100%"}, headers=reception_headers)
+
+    assert response.status_code == 200
+    assert response.json()["total"] == 1
+
+
+def test_patients_are_paginated_and_ordered_by_id(
+    client: TestClient, reception_headers
+) -> None:
+    """Pages are stable and ordered by id."""
+    for index in range(5):
+        client.post(
+            "/patients",
+            json={"full_name": f"Patient {index}"},
+            headers=reception_headers,
+        )
+
+    first = client.get(
+        "/patients", params={"page": 1, "size": 2}, headers=reception_headers
+    ).json()
+    second = client.get(
+        "/patients", params={"page": 2, "size": 2}, headers=reception_headers
+    ).json()
+
+    assert first["total"] == 5
+    assert [item["id"] for item in first["items"]] == [1, 2]
+    assert [item["id"] for item in second["items"]] == [3, 4]
+    assert first["page"] == 1 and second["page"] == 2
+
+
+def test_page_size_above_one_hundred_is_rejected(
+    client: TestClient, reception_headers
+) -> None:
+    """size=101 fails validation."""
+    response = client.get(
+        "/patients", params={"size": 101}, headers=reception_headers
+    )
+
+    assert response.status_code == 422

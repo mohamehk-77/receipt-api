@@ -1,110 +1,157 @@
-"""Tests for JWT authentication endpoints and dependencies."""
+"""Phase 2 tests for login and the current-user endpoint."""
 
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 
 from fastapi.testclient import TestClient
-from sqlalchemy.orm import Session
+import jwt
 
+from app.config import settings
 from app.models import ReceptionUser
-from app.security import create_access_token, hash_password
+from app.security import create_access_token
 
 
-def test_login_with_json_succeeds(client: TestClient, seeded_db: Session) -> None:
-    """POST /auth/login accepts JSON credentials and returns a Bearer JWT."""
+def test_login_returns_bearer_token(client: TestClient, create_user) -> None:
+    """Valid credentials return an access token of type bearer."""
+    create_user("reception1", "recept1234", role="reception")
+
     response = client.post(
         "/auth/login",
-        json={"username": "admin", "password": "admin1234"},
+        data={"username": "reception1", "password": "recept1234"},
     )
+
     assert response.status_code == 200
-    data = response.json()
-    assert data["token_type"] == "bearer"
-    assert data["expires_in"] > 0
-    assert isinstance(data["access_token"], str) and len(data["access_token"]) > 10
-    assert data["user"]["username"] == "admin"
-    assert data["user"]["role"] == "admin"
-    assert "password_hash" not in data["user"]
+    body = response.json()
+    assert body["token_type"] == "bearer"
+    assert body["access_token"]
 
 
-def test_login_with_oauth2_form_succeeds(
-    client: TestClient, seeded_db: Session
-) -> None:
-    """POST /auth/login also accepts form-urlencoded OAuth2 password grants."""
+def test_login_rejects_wrong_password(client: TestClient, create_user) -> None:
+    """A wrong password answers 401 without revealing which part was wrong."""
+    create_user("reception1", "recept1234", role="reception")
+
     response = client.post(
         "/auth/login",
-        data={"username": "admin", "password": "admin1234"},
+        data={"username": "reception1", "password": "wrong-password"},
     )
+
+    assert response.status_code == 401
+    assert response.json()["detail"] == "Incorrect username or password"
+
+
+def test_login_rejects_unknown_username(client: TestClient) -> None:
+    """An account that does not exist answers 401."""
+    response = client.post(
+        "/auth/login",
+        data={"username": "ghost", "password": "whatever1"},
+    )
+
+    assert response.status_code == 401
+
+
+def test_login_rejects_inactive_user(client: TestClient, create_user) -> None:
+    """A deactivated account cannot obtain a token."""
+    create_user("retired", "retired123", role="reception", is_active=0)
+
+    response = client.post(
+        "/auth/login",
+        data={"username": "retired", "password": "retired123"},
+    )
+
+    assert response.status_code == 401
+    assert response.json()["detail"] == "Inactive user"
+
+
+def test_me_returns_current_user(client: TestClient, reception_headers) -> None:
+    """GET /auth/me describes the account behind the token."""
+    response = client.get("/auth/me", headers=reception_headers)
+
     assert response.status_code == 200
-    assert response.json()["user"]["username"] == "admin"
+    body = response.json()
+    assert body["username"] == "reception1"
+    assert body["role"] == "reception"
+    assert "password_hash" not in body
 
 
-def test_login_rejects_invalid_credentials(
-    client: TestClient, seeded_db: Session
-) -> None:
-    """Wrong password or unknown username returns 401."""
-    bad_password = client.post(
-        "/auth/login",
-        json={"username": "admin", "password": "wrong-password"},
-    )
-    assert bad_password.status_code == 401
+def test_me_without_token_returns_401(client: TestClient) -> None:
+    """No Authorization header answers 401."""
+    response = client.get("/auth/me")
 
-    unknown_user = client.post(
-        "/auth/login",
-        json={"username": "nobody", "password": "admin1234"},
-    )
-    assert unknown_user.status_code == 401
+    assert response.status_code == 401
 
 
-def test_login_rejects_inactive_user(
-    client: TestClient, seeded_db: Session
-) -> None:
-    """Inactive users cannot log in and receive 403."""
-    inactive = ReceptionUser(
-        full_name="حساب معطل",
-        username="disabled_staff",
-        password_hash=hash_password("pass1234"),
-        role="reception",
-        is_active=0,
-    )
-    seeded_db.add(inactive)
-    seeded_db.commit()
-
-    response = client.post(
-        "/auth/login",
-        json={"username": "disabled_staff", "password": "pass1234"},
-    )
-    assert response.status_code == 403
-
-
-def test_auth_me_validates_token_and_active_status(
-    client: TestClient,
-    seeded_db: Session,
-    reception_user: ReceptionUser,
-    reception_headers: dict[str, str],
-) -> None:
-    """GET /auth/me validates Bearer tokens, expiry, and active user status."""
-    unauth = client.get("/auth/me")
-    assert unauth.status_code == 401
-
-    bad_token = client.get(
+def test_me_with_invalid_token_returns_401(client: TestClient) -> None:
+    """A garbage token answers 401."""
+    response = client.get(
         "/auth/me", headers={"Authorization": "Bearer not-a-jwt"}
     )
-    assert bad_token.status_code == 401
 
-    expired_token = create_access_token(
-        subject=reception_user.id,
-        role=reception_user.role,
-        expires_delta=timedelta(seconds=-10),
-    )
-    expired_res = client.get(
-        "/auth/me", headers={"Authorization": f"Bearer {expired_token}"}
-    )
-    assert expired_res.status_code == 401
+    assert response.status_code == 401
 
-    ok_res = client.get("/auth/me", headers=reception_headers)
-    assert ok_res.status_code == 200
-    assert ok_res.json()["username"] == "reception1"
 
-    reception_user.is_active = 0
-    seeded_db.commit()
-    deactivated_res = client.get("/auth/me", headers=reception_headers)
-    assert deactivated_res.status_code == 403
+def test_me_with_expired_token_returns_401(client: TestClient, create_user) -> None:
+    """A correctly signed but expired token answers 401."""
+    user_id = create_user("reception1", "recept1234", role="reception")
+    expired = create_access_token(user_id, expires_delta=timedelta(minutes=-5))
+
+    response = client.get("/auth/me", headers={"Authorization": f"Bearer {expired}"})
+
+    assert response.status_code == 401
+    assert response.json()["detail"] == "Token has expired"
+
+
+def test_me_with_wrong_token_type_returns_401(client: TestClient, create_user) -> None:
+    """A token whose type claim is not 'access' is refused."""
+    user_id = create_user("reception1", "recept1234", role="reception")
+    now = datetime.now(timezone.utc)
+    payload = {
+        "sub": str(user_id),
+        "iat": now,
+        "exp": now + timedelta(minutes=5),
+        "type": "refresh",
+    }
+    token = jwt.encode(payload, settings.JWT_SECRET, algorithm=settings.JWT_ALGORITHM)
+
+    response = client.get("/auth/me", headers={"Authorization": f"Bearer {token}"})
+
+    assert response.status_code == 401
+
+
+def test_me_with_token_of_deactivated_user_returns_401(
+    client: TestClient, create_user, session_factory
+) -> None:
+    """A token that is still valid is refused once the account is deactivated."""
+    user_id = create_user("reception1", "recept1234", role="reception")
+    token = create_access_token(user_id)
+
+    session = session_factory()
+    try:
+        user = session.get(ReceptionUser, user_id)
+        assert user is not None
+        user.is_active = 0
+        session.commit()
+    finally:
+        session.close()
+
+    response = client.get("/auth/me", headers={"Authorization": f"Bearer {token}"})
+
+    assert response.status_code == 401
+    assert response.json()["detail"] == "Inactive user"
+
+
+def test_me_with_token_of_deleted_user_returns_401(
+    client: TestClient, create_user, session_factory
+) -> None:
+    """A token for a user id that no longer exists answers 401."""
+    user_id = create_user("gone", "gone1234", role="reception")
+    token = create_access_token(user_id)
+
+    session = session_factory()
+    try:
+        session.delete(session.get(ReceptionUser, user_id))
+        session.commit()
+    finally:
+        session.close()
+
+    response = client.get("/auth/me", headers={"Authorization": f"Bearer {token}"})
+
+    assert response.status_code == 401

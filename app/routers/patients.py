@@ -1,48 +1,27 @@
-"""Patient directory management routes."""
+"""Patient registration and name search for authenticated staff."""
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import or_, select
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, Query, status
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.deps import get_current_user, get_db
-from app.models import Patient
-from app.schemas import PatientCreate, PatientOut, PatientUpdate
+from app.database import get_db
+from app.deps import get_current_user
+from app.models import Patient, ReceptionUser
+from app.schemas import PatientCreate, PatientPage, PatientRead
+from app.services.search import escape_like
 
-router = APIRouter(
-    prefix="/patients",
-    tags=["Patients"],
-    dependencies=[Depends(get_current_user)],
-)
+router = APIRouter(prefix="/patients", tags=["Patients"])
 
 
-@router.get("", response_model=list[PatientOut])
-def list_patients(
-    q: str | None = Query(default=None, description="Search by patient name or phone"),
-    limit: int = Query(default=50, ge=1, le=200),
-    offset: int = Query(default=0, ge=0),
-    db: Session = Depends(get_db),
-) -> list[PatientOut]:
-    """List or search patients ordered from most recently created."""
-    stmt = select(Patient).order_by(Patient.id.desc())
-    if q is not None and q.strip():
-        term = f"%{q.strip()}%"
-        stmt = stmt.where(
-            or_(
-                Patient.full_name.ilike(term),
-                Patient.phone.ilike(term),
-            )
-        )
-    stmt = stmt.offset(offset).limit(limit)
-    patients = db.scalars(stmt).all()
-    return [PatientOut.model_validate(patient) for patient in patients]
-
-
-@router.post("", response_model=PatientOut, status_code=status.HTTP_201_CREATED)
+@router.post("", response_model=PatientRead, status_code=status.HTTP_201_CREATED)
 def create_patient(
     payload: PatientCreate,
-    db: Session = Depends(get_db),
-) -> PatientOut:
-    """Register a new patient record."""
+    db: Annotated[Session, Depends(get_db)],
+    _current_user: Annotated[ReceptionUser, Depends(get_current_user)],
+) -> Patient:
+    """Register a patient; any authenticated staff member may do this."""
     patient = Patient(
         full_name=payload.full_name,
         phone=payload.phone,
@@ -51,46 +30,38 @@ def create_patient(
     db.add(patient)
     db.commit()
     db.refresh(patient)
-    return PatientOut.model_validate(patient)
+    return patient
 
 
-@router.get("/{patient_id}", response_model=PatientOut)
-def get_patient(
-    patient_id: int,
-    db: Session = Depends(get_db),
-) -> PatientOut:
-    """Retrieve a single patient record by ID."""
-    patient = db.get(Patient, patient_id)
-    if patient is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Patient not found",
-        )
-    return PatientOut.model_validate(patient)
-
-
-@router.patch("/{patient_id}", response_model=PatientOut)
-def update_patient(
-    patient_id: int,
-    payload: PatientUpdate,
-    db: Session = Depends(get_db),
-) -> PatientOut:
-    """Update a patient's name, phone, or age."""
-    patient = db.get(Patient, patient_id)
-    if patient is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Patient not found",
+@router.get("", response_model=PatientPage)
+def list_patients(
+    db: Annotated[Session, Depends(get_db)],
+    _current_user: Annotated[ReceptionUser, Depends(get_current_user)],
+    q: Annotated[str | None, Query(description="Partial name search")] = None,
+    page: Annotated[int, Query(ge=1)] = 1,
+    size: Annotated[int, Query(ge=1, le=100)] = 20,
+) -> PatientPage:
+    """Search patients by name, newest id order, one page at a time."""
+    filters = []
+    needle = (q or "").strip()
+    if needle:
+        filters.append(
+            Patient.full_name.ilike(f"%{escape_like(needle)}%", escape="\\")
         )
 
-    updates = payload.model_dump(exclude_unset=True)
-    if "full_name" in updates and updates["full_name"] is not None:
-        patient.full_name = updates["full_name"]
-    if "phone" in updates:
-        patient.phone = updates["phone"]
-    if "age" in updates:
-        patient.age = updates["age"]
-
-    db.commit()
-    db.refresh(patient)
-    return PatientOut.model_validate(patient)
+    total = db.scalar(
+        select(func.count()).select_from(Patient).where(*filters)
+    ) or 0
+    rows = db.scalars(
+        select(Patient)
+        .where(*filters)
+        .order_by(Patient.id)
+        .offset((page - 1) * size)
+        .limit(size)
+    ).all()
+    return PatientPage(
+        items=[PatientRead.model_validate(row) for row in rows],
+        total=total,
+        page=page,
+        size=size,
+    )

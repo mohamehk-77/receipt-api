@@ -1,91 +1,126 @@
-"""Tests for medical service catalog endpoints and RBAC."""
+"""Phase 2 tests for the service catalogue."""
 
 from fastapi.testclient import TestClient
 
 
-def test_reception_can_read_but_not_modify_services(
-    client: TestClient, reception_headers: dict[str, str]
+def test_list_returns_active_services_only(
+    client: TestClient, reception_headers, create_service
 ) -> None:
-    """Reception staff can list/read services, but receive 403 on create/update."""
-    list_res = client.get("/services", headers=reception_headers)
-    assert list_res.status_code == 200
-    services = list_res.json()
-    assert len(services) == 5
+    """An inactive service is hidden from the public list."""
+    active_id = create_service("كشف باطنة", is_active=1)
+    create_service("خدمة موقوفة", is_active=0)
 
-    first_id = services[0]["id"]
-    assert client.get(f"/services/{first_id}", headers=reception_headers).status_code == 200
+    response = client.get("/services", headers=reception_headers)
 
-    create_res = client.post(
+    assert response.status_code == 200
+    ids = [service["id"] for service in response.json()]
+    assert ids == [active_id]
+
+
+def test_list_requires_authentication(client: TestClient) -> None:
+    """Without a token the list answers 401."""
+    response = client.get("/services")
+
+    assert response.status_code == 401
+
+
+def test_admin_creates_service(client: TestClient, admin_headers) -> None:
+    """POST /services stores both period prices."""
+    response = client.post(
         "/services",
-        headers=reception_headers,
-        json={
-            "name": "تحليل دم",
-            "day_price_cents": 8000,
-            "night_price_cents": 10000,
-        },
+        json={"name": "رسم قلب", "day_price_cents": 10000, "night_price_cents": 12500},
+        headers=admin_headers,
     )
-    assert create_res.status_code == 403
 
-    patch_res = client.patch(
-        f"/services/{first_id}",
-        headers=reception_headers,
-        json={"day_price_cents": 18000},
-    )
-    assert patch_res.status_code == 403
+    assert response.status_code == 201
+    body = response.json()
+    assert body["name"] == "رسم قلب"
+    assert body["day_price_cents"] == 10000
+    assert body["night_price_cents"] == 12500
+    assert body["is_active"] is True
 
 
-def test_admin_service_crud_and_constraints(
-    client: TestClient, admin_headers: dict[str, str]
+def test_duplicate_service_name_returns_409(
+    client: TestClient, admin_headers
 ) -> None:
-    """Admin can create/update services; duplicate names and negative prices fail."""
-    create_res = client.post(
+    """Service names are unique."""
+    payload = {"name": "أشعة سينية", "day_price_cents": 25000}
+    first = client.post("/services", json=payload, headers=admin_headers)
+    second = client.post("/services", json=payload, headers=admin_headers)
+
+    assert first.status_code == 201
+    assert second.status_code == 409
+
+
+def test_reception_cannot_create_or_update_services(
+    client: TestClient, reception_headers, create_service
+) -> None:
+    """Both write endpoints are admin only."""
+    service_id = create_service("كشف أطفال")
+
+    created = client.post(
         "/services",
-        headers=admin_headers,
-        json={
-            "name": "موجات صوتية",
-            "day_price_cents": 30000,
-            "night_price_cents": 35000,
-        },
+        json={"name": "خدمة جديدة", "day_price_cents": 1000},
+        headers=reception_headers,
     )
-    assert create_res.status_code == 201
-    svc = create_res.json()
-    assert svc["is_active"] is True
+    updated = client.patch(
+        f"/services/{service_id}", json={"day_price_cents": 9999}, headers=reception_headers
+    )
 
-    dup_res = client.post(
+    assert created.status_code == 403
+    assert updated.status_code == 403
+
+
+def test_patch_updates_only_the_given_fields(
+    client: TestClient, admin_headers, create_service
+) -> None:
+    """A partial update leaves the untouched fields alone."""
+    service_id = create_service("كشف عظام", day_price_cents=20000, night_price_cents=25000)
+
+    response = client.patch(
+        f"/services/{service_id}",
+        json={"day_price_cents": 22000},
+        headers=admin_headers,
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["day_price_cents"] == 22000
+    assert body["night_price_cents"] == 25000
+    assert body["name"] == "كشف عظام"
+
+
+def test_patch_can_deactivate_a_service(
+    client: TestClient, admin_headers, create_service, reception_headers
+) -> None:
+    """Deactivating through PATCH removes the service from the active list."""
+    service_id = create_service("كشف أنف وأذن")
+
+    patched = client.patch(
+        f"/services/{service_id}", json={"is_active": False}, headers=admin_headers
+    )
+    listed = client.get("/services", headers=reception_headers)
+
+    assert patched.status_code == 200
+    assert patched.json()["is_active"] is False
+    assert service_id not in [service["id"] for service in listed.json()]
+
+
+def test_patch_missing_service_returns_404(client: TestClient, admin_headers) -> None:
+    """Patching an id that does not exist answers 404."""
+    response = client.patch(
+        "/services/9999", json={"day_price_cents": 100}, headers=admin_headers
+    )
+
+    assert response.status_code == 404
+
+
+def test_negative_price_is_rejected(client: TestClient, admin_headers) -> None:
+    """Prices are stored in cents and cannot be negative."""
+    response = client.post(
         "/services",
+        json={"name": "سعر سالب", "day_price_cents": -1},
         headers=admin_headers,
-        json={
-            "name": "موجات صوتية",
-            "day_price_cents": 10000,
-            "night_price_cents": 10000,
-        },
     )
-    assert dup_res.status_code == 409
 
-    neg_res = client.post(
-        "/services",
-        headers=admin_headers,
-        json={
-            "name": "خدمة خاطئة",
-            "day_price_cents": -100,
-            "night_price_cents": 1000,
-        },
-    )
-    assert neg_res.status_code == 422
-
-    deactivate_res = client.patch(
-        f"/services/{svc['id']}",
-        headers=admin_headers,
-        json={"is_active": False, "night_price_cents": 40000},
-    )
-    assert deactivate_res.status_code == 200
-    assert deactivate_res.json()["is_active"] is False
-    assert deactivate_res.json()["night_price_cents"] == 40000
-
-    active_only = client.get("/services", headers=admin_headers).json()
-    assert all(item["id"] != svc["id"] for item in active_only)
-
-    all_services = client.get(
-        "/services?include_inactive=true", headers=admin_headers
-    ).json()
-    assert any(item["id"] == svc["id"] for item in all_services)
+    assert response.status_code == 422

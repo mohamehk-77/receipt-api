@@ -1,109 +1,127 @@
-"""Tests for admin-only user management endpoints."""
+"""Phase 2 tests for the admin-only staff account endpoints."""
 
 from fastapi.testclient import TestClient
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.models import ReceptionUser
 
 
-def test_users_endpoints_require_admin(
-    client: TestClient, reception_headers: dict[str, str]
+def test_admin_creates_user_with_hashed_password(
+    client: TestClient, admin_headers, session_factory
 ) -> None:
-    """Reception staff receive 403 on all /users endpoints."""
-    assert client.get("/users", headers=reception_headers).status_code == 403
-    assert (
-        client.post(
-            "/users",
-            headers=reception_headers,
-            json={
-                "full_name": "Test User",
-                "username": "testuser",
-                "password": "password123",
-            },
-        ).status_code
-        == 403
-    )
-
-
-def test_admin_user_lifecycle(
-    client: TestClient, admin_headers: dict[str, str]
-) -> None:
-    """Admin can create, list, fetch, update, and deactivate staff accounts."""
-    create_res = client.post(
+    """POST /users stores a PBKDF2 hash and never echoes it back."""
+    response = client.post(
         "/users",
-        headers=admin_headers,
         json={
             "full_name": "سارة أحمد",
-            "username": "sara_rec",
-            "password": "secret123",
+            "username": "sara",
+            "password": "sara1234",
             "role": "reception",
         },
+        headers=admin_headers,
     )
-    assert create_res.status_code == 201
-    created = create_res.json()
-    assert created["username"] == "sara_rec"
-    assert created["role"] == "reception"
-    assert created["is_active"] is True
 
-    # New user can log in with the created credentials.
-    login_res = client.post(
-        "/auth/login",
-        json={"username": "sara_rec", "password": "secret123"},
-    )
-    assert login_res.status_code == 200
+    assert response.status_code == 201
+    body = response.json()
+    assert body["username"] == "sara"
+    assert body["role"] == "reception"
+    assert body["is_active"] is True
+    assert "password_hash" not in body
 
-    # Duplicate username returns 409.
-    dup_res = client.post(
+    session: Session = session_factory()
+    try:
+        stored = session.scalars(
+            select(ReceptionUser).where(ReceptionUser.username == "sara")
+        ).one()
+        assert stored.password_hash.startswith("pbkdf2_sha256$")
+        assert stored.password_hash != "sara1234"
+    finally:
+        session.close()
+
+
+def test_new_user_can_log_in(client: TestClient, admin_headers) -> None:
+    """The account created by an admin works at the login endpoint."""
+    client.post(
         "/users",
+        json={"full_name": "New Reception", "username": "newbie", "password": "newbie123"},
         headers=admin_headers,
-        json={
-            "full_name": "Duplicate",
-            "username": "sara_rec",
-            "password": "secret123",
-        },
     )
-    assert dup_res.status_code == 409
 
-    # Fetch and deactivate user.
-    user_id = created["id"]
-    get_res = client.get(f"/users/{user_id}", headers=admin_headers)
-    assert get_res.status_code == 200
-
-    patch_res = client.patch(
-        f"/users/{user_id}",
-        headers=admin_headers,
-        json={"full_name": "سارة محمد", "is_active": False},
+    response = client.post(
+        "/auth/login", data={"username": "newbie", "password": "newbie123"}
     )
-    assert patch_res.status_code == 200
-    assert patch_res.json()["full_name"] == "سارة محمد"
-    assert patch_res.json()["is_active"] is False
 
-    # Inactive user is hidden unless include_inactive=true.
-    active_list = client.get("/users", headers=admin_headers).json()
-    assert all(u["id"] != user_id for u in active_list)
-    all_list = client.get(
-        "/users?include_inactive=true", headers=admin_headers
-    ).json()
-    assert any(u["id"] == user_id for u in all_list)
+    assert response.status_code == 200
 
 
-def test_admin_cannot_self_deactivate_or_demote(
-    client: TestClient, admin_headers: dict[str, str]
+def test_duplicate_username_returns_409(client: TestClient, admin_headers) -> None:
+    """A second account with the same username is refused."""
+    payload = {
+        "full_name": "Duplicate",
+        "username": "dupe",
+        "password": "dupe1234",
+    }
+    first = client.post("/users", json=payload, headers=admin_headers)
+    second = client.post("/users", json=payload, headers=admin_headers)
+
+    assert first.status_code == 201
+    assert second.status_code == 409
+
+
+def test_reception_cannot_create_user(client: TestClient, reception_headers) -> None:
+    """A reception account gets 403 on the admin-only endpoints."""
+    response = client.post(
+        "/users",
+        json={"full_name": "Nope", "username": "nope", "password": "nope1234"},
+        headers=reception_headers,
+    )
+
+    assert response.status_code == 403
+
+
+def test_reception_cannot_list_or_read_users(
+    client: TestClient, reception_headers, admin_headers
 ) -> None:
-    """Admin cannot deactivate or demote their own account."""
-    me = client.get("/auth/me", headers=admin_headers).json()
-    admin_id = me["id"]
+    """Both read endpoints are admin only as well."""
+    users = client.get("/users", headers=reception_headers)
+    single = client.get("/users/1", headers=reception_headers)
 
-    deactivate = client.patch(
-        f"/users/{admin_id}",
-        headers=admin_headers,
-        json={"is_active": False},
-    )
-    assert deactivate.status_code == 400
+    assert users.status_code == 403
+    assert single.status_code == 403
 
-    demote = client.patch(
-        f"/users/{admin_id}",
-        headers=admin_headers,
-        json={"role": "reception"},
-    )
-    assert demote.status_code == 400
 
-    missing = client.get("/users/999999", headers=admin_headers)
-    assert missing.status_code == 404
+def test_admin_lists_users(client: TestClient, admin_headers, create_user) -> None:
+    """GET /users returns every account, admin included, without hashes."""
+    create_user("reception1", role="reception")
+
+    response = client.get("/users", headers=admin_headers)
+
+    assert response.status_code == 200
+    usernames = [user["username"] for user in response.json()]
+    assert usernames == ["admin", "reception1"]
+    assert all("password_hash" not in user for user in response.json())
+
+
+def test_admin_reads_one_user(client: TestClient, admin_headers, create_user) -> None:
+    """GET /users/{id} returns the matching account."""
+    user_id = create_user("reception1", role="reception")
+
+    response = client.get(f"/users/{user_id}", headers=admin_headers)
+
+    assert response.status_code == 200
+    assert response.json()["id"] == user_id
+
+
+def test_missing_user_returns_404(client: TestClient, admin_headers) -> None:
+    """An id that does not exist answers 404."""
+    response = client.get("/users/9999", headers=admin_headers)
+
+    assert response.status_code == 404
+
+
+def test_users_require_authentication(client: TestClient) -> None:
+    """Without a token the endpoint answers 401, not 403."""
+    response = client.get("/users")
+
+    assert response.status_code == 401

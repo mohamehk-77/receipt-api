@@ -6,3 +6,4 @@ PyJWT==2.15.1
 python-multipart==0.0.37
 pytest==9.2.0
 httpx==0.29.0
+tzdata==2026.6

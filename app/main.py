@@ -26,16 +26,10 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
 
 app = FastAPI(
     title="Receipt API (إذن القبض)",
-    version="0.1.0",
+    version="0.2.0",
     description="Hospital reception paid-case and receipt voucher API.",
     lifespan=lifespan,
 )
-
-app.include_router(auth.router)
-app.include_router(users.router)
-app.include_router(patients.router)
-app.include_router(services.router)
-app.include_router(cases.router)
 
 
 @app.exception_handler(Exception)
@@ -60,3 +54,10 @@ def health_check(db: Session = Depends(database.get_db)) -> HealthResponse:
     """Verify application and database connectivity."""
     db.execute(text("SELECT 1"))
     return HealthResponse(status="ok", database="connected")
+
+
+app.include_router(auth.router)
+app.include_router(users.router)
+app.include_router(patients.router)
+app.include_router(services.router)
+app.include_router(cases.router)

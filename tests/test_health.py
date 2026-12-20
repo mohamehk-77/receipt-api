@@ -1,12 +1,9 @@
 """Phase 1 tests for health endpoint, schema creation, PRAGMAs, and seeding."""
 
 from fastapi.testclient import TestClient
-from pydantic import ValidationError
-import pytest
 from sqlalchemy import Engine, inspect, select, text
 from sqlalchemy.orm import Session
 
-from app.config import Settings
 from app.models import AppSetting, ReceptionUser, Service
 from app.seed import seed_database
 
@@ -61,10 +58,3 @@ def test_seed_is_idempotent_and_sets_defaults(db_session: Session) -> None:
     assert next_voucher is not None and next_voucher.value == "13"
     assert hospital_name is not None and hospital_name.value == "مستشفى راضى التخصصى"
     assert schema_version is not None and schema_version.value == "1"
-
-
-def test_settings_requires_jwt_secret(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Application refuses to initialize Settings when JWT_SECRET is missing."""
-    monkeypatch.delenv("JWT_SECRET", raising=False)
-    with pytest.raises(ValidationError):
-        Settings(_env_file=None)

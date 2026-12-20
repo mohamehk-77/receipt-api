@@ -1,4 +1,4 @@
-"""Password hashing and JWT access token utilities."""
+"""Password hashing (PBKDF2-HMAC-SHA256) and JWT access tokens."""
 
 import base64
 from datetime import datetime, timedelta, timezone
@@ -13,6 +13,7 @@ from app.config import settings
 
 PBKDF2_ITERATIONS = 260_000
 SALT_BYTES = 16
+TOKEN_TYPE = "access"
 
 
 def hash_password(password: str) -> str:
@@ -51,32 +52,33 @@ def verify_password(password: str, stored_hash: str) -> bool:
 
 
 def create_access_token(
-    subject: str | int,
-    role: str,
+    user_id: int,
     expires_delta: timedelta | None = None,
 ) -> str:
-    """Create a signed JWT access token for the given user subject and role."""
-    now = datetime.now(timezone.utc)
-    expire = now + (
-        expires_delta
-        if expires_delta is not None
-        else timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
-    )
+    """Build a signed JWT access token for the given user id.
+
+    Claims: sub (user id as text, as PyJWT requires), iat, exp and type.
+    The lifetime defaults to settings.ACCESS_TOKEN_EXPIRE_MINUTES.
+    """
+    issued_at = datetime.now(timezone.utc)
+    if expires_delta is None:
+        expires_delta = timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
     payload: dict[str, Any] = {
-        "sub": str(subject),
-        "role": role,
-        "iat": int(now.timestamp()),
-        "exp": int(expire.timestamp()),
+        "sub": str(user_id),
+        "iat": issued_at,
+        "exp": issued_at + expires_delta,
+        "type": TOKEN_TYPE,
     }
-    return jwt.encode(
-        payload,
-        settings.JWT_SECRET,
-        algorithm=settings.JWT_ALGORITHM,
-    )
+    return jwt.encode(payload, settings.JWT_SECRET, algorithm=settings.JWT_ALGORITHM)
 
 
-def decode_access_token(token: str) -> dict[str, Any]:
-    """Decode and validate a JWT access token, raising PyJWTError on failure."""
+def decode_token(token: str) -> dict[str, Any]:
+    """Decode and verify a JWT access token.
+
+    Raises jwt.ExpiredSignatureError when the token has expired and another
+    jwt.InvalidTokenError subclass for a bad signature, a malformed token or a
+    missing required claim.
+    """
     return jwt.decode(
         token,
         settings.JWT_SECRET,

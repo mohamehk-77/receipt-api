@@ -1,318 +1,485 @@
-"""Tests for transactional sequential case registration and case listing."""
+"""Phase 2 tests for case registration, vouchers and case lookup."""
 
-from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
+import threading
 
 from fastapi.testclient import TestClient
-from sqlalchemy import select
-from sqlalchemy.orm import Session
 
-from app.models import AppSetting, Case, ReceptionUser, Service
-from app.security import create_access_token
-from app.services.cases import resolve_current_period
+from app.models import Case
 
 
-def _create_patient(client: TestClient, headers: dict[str, str], name: str = "خالد سعيد") -> int:
-    res = client.post(
-        "/patients",
-        headers=headers,
-        json={"full_name": name, "phone": "01011112222", "age": 40},
-    )
-    assert res.status_code == 201
-    return res.json()["id"]
-
-
-def test_sequential_voucher_numbers_and_period_pricing(
-    client: TestClient,
-    seeded_db: Session,
-    reception_headers: dict[str, str],
-) -> None:
-    """POST /cases issues sequential vouchers starting at 13 and resolves day/night prices."""
-    patient_id = _create_patient(client, reception_headers)
-    service = seeded_db.scalar(select(Service).where(Service.name == "كشف باطنة"))
-    assert service is not None
-
-    # Day shift case uses day_price_cents (15000) -> voucher 13
-    day_res = client.post(
-        "/cases",
-        headers=reception_headers,
-        json={
-            "patient_id": patient_id,
-            "service_id": service.id,
-            "doctor_name": "د. طارق",
-            "payment_method": "cash",
-            "period": "day",
-        },
-    )
-    assert day_res.status_code == 201
-    day_case = day_res.json()
-    assert day_case["voucher_no"] == 13
-    assert day_case["service_name"] == "كشف باطنة"
-    assert day_case["amount_cents"] == 15000
-    assert day_case["period"] == "day"
-    assert day_case["status"] == "active"
-    assert day_case["patient_name"] == "خالد سعيد"
-
-    # Night shift case uses night_price_cents (20000) -> voucher 14
-    night_res = client.post(
-        "/cases",
-        headers=reception_headers,
-        json={
-            "patient_id": patient_id,
-            "service_id": service.id,
-            "payment_method": "card",
-            "period": "night",
-        },
-    )
-    assert night_res.status_code == 201
-    night_case = night_res.json()
-    assert night_case["voucher_no"] == 14
-    assert night_case["amount_cents"] == 20000
-
-    # Custom ad-hoc service without service_id -> voucher 15
-    custom_res = client.post(
-        "/cases",
-        headers=reception_headers,
-        json={
-            "patient_id": patient_id,
-            "service_name": "ضماد جروح",
-            "amount_cents": 7500,
-            "payment_method": "bank_transfer",
-            "period": "day",
-            "notes": "حالة طوارئ",
-        },
-    )
-    assert custom_res.status_code == 201
-    assert custom_res.json()["voucher_no"] == 15
-    assert custom_res.json()["service_id"] is None
-
-    seeded_db.expire_all()
-    next_voucher = seeded_db.get(AppSetting, "next_voucher_no")
-    assert next_voucher is not None
-    assert next_voucher.value == "16"
-
-
-def test_failed_case_creation_does_not_burn_voucher_numbers(
-    client: TestClient,
-    seeded_db: Session,
-    reception_headers: dict[str, str],
-) -> None:
-    """Validation, missing references, or DB errors must leave next_voucher_no unchanged."""
-    patient_id = _create_patient(client, reception_headers)
-
-    inactive_svc = Service(
-        name="خدمة متوقفة",
-        day_price_cents=10000,
-        night_price_cents=12000,
-        is_active=0,
-    )
-    seeded_db.add(inactive_svc)
-    seeded_db.commit()
-
-    # Missing patient -> 404
-    assert (
-        client.post(
-            "/cases",
-            headers=reception_headers,
-            json={
-                "patient_id": 999999,
-                "service_name": "كشف",
-                "amount_cents": 10000,
-                "payment_method": "cash",
-                "period": "day",
-            },
-        ).status_code
-        == 404
-    )
-
-    # Inactive service -> 400
-    assert (
-        client.post(
-            "/cases",
-            headers=reception_headers,
-            json={
-                "patient_id": patient_id,
-                "service_id": inactive_svc.id,
-                "payment_method": "cash",
-                "period": "day",
-            },
-        ).status_code
-        == 400
-    )
-
-    # Missing amount_cents for custom service -> 422
-    assert (
-        client.post(
-            "/cases",
-            headers=reception_headers,
-            json={
-                "patient_id": patient_id,
-                "service_name": "خدمة خاصة",
-                "payment_method": "cash",
-            },
-        ).status_code
-        == 422
-    )
-
-    seeded_db.expire_all()
-    next_voucher = seeded_db.get(AppSetting, "next_voucher_no")
-    assert next_voucher is not None
-    assert next_voucher.value == "13"
-
-
-def test_rollback_on_mid_transaction_error_preserves_voucher_counter(
-    client: TestClient,
-    seeded_db: Session,
-    reception_headers: dict[str, str],
-) -> None:
-    """An unexpected DB error after incrementing next_voucher_no rolls back cleanly."""
-    patient_id = _create_patient(client, reception_headers)
-
-    # Inject a duplicate voucher_no conflict after allocation by inserting voucher 13 directly.
-    creator = seeded_db.scalar(
-        select(ReceptionUser).where(ReceptionUser.username == "reception1")
-    )
-    assert creator is not None
-    seeded_db.add(
-        Case(
-            voucher_no=13,
+def _insert_case(
+    session_factory,
+    patient_id: int,
+    user_id: int,
+    voucher_no: int,
+    created_at: datetime,
+    *,
+    status: str = "active",
+    amount_cents: int = 15000,
+) -> int:
+    """Insert a case row directly, to control created_at and status in tests."""
+    session = session_factory()
+    try:
+        case = Case(
+            voucher_no=voucher_no,
             patient_id=patient_id,
-            service_name="حجز مسبق",
-            amount_cents=5000,
+            doctor_name="د. تجريبي",
+            service_id=None,
+            service_name="خدمة مباشرة",
+            amount_cents=amount_cents,
             payment_method="cash",
+            notes=None,
             period="day",
-            created_by=creator.id,
-            status="active",
+            created_by=user_id,
+            created_at=created_at.isoformat(),
+            status=status,
         )
-    )
-    seeded_db.commit()
-
-    # Attempting to register when next_voucher_no=13 collides with unique(voucher_no) -> 500
-    with TestClient(client.app, raise_server_exceptions=False) as non_raising_client:
-        res = non_raising_client.post(
-            "/cases",
-            headers=reception_headers,
-            json={
-                "patient_id": patient_id,
-                "service_name": "كشف سريع",
-                "amount_cents": 10000,
-                "payment_method": "cash",
-                "period": "day",
-            },
-        )
-        assert res.status_code == 500
-
-    seeded_db.expire_all()
-    next_voucher = seeded_db.get(AppSetting, "next_voucher_no")
-    assert next_voucher is not None
-    assert next_voucher.value == "13"
+        session.add(case)
+        session.commit()
+        session.refresh(case)
+        return case.id
+    finally:
+        session.close()
 
 
-def test_concurrent_case_creation_produces_unique_sequential_vouchers(
+def test_create_case_returns_voucher_and_snapshot(
     client: TestClient,
-    seeded_db: Session,
-    reception_user: ReceptionUser,
+    reception_headers,
+    reception_token,
+    create_patient,
+    create_service,
+    set_voucher_counter,
+    session_factory,
+    monkeypatch,
 ) -> None:
-    """Concurrent POST /cases requests serialize cleanly with zero gaps or duplicates."""
-    token = create_access_token(subject=reception_user.id, role=reception_user.role)
-    headers = {"Authorization": f"Bearer {token}"}
-    patient_id = _create_patient(client, headers, name="مريض متزامن")
-    service = seeded_db.scalar(select(Service).where(Service.name == "رسم قلب"))
-    assert service is not None
+    """The first case gets voucher 13 with the service name snapshotted."""
+    monkeypatch.setattr("app.routers.cases.period_for", lambda: "night")
+    set_voucher_counter(13)
+    patient_id = create_patient("أحمد علي")
+    service_id = create_service("كشف باطنة", day_price_cents=15000, night_price_cents=20000)
 
-    def _submit_one(index: int) -> int:
-        res = client.post(
-            "/cases",
-            headers=headers,
-            json={
-                "patient_id": patient_id,
-                "service_id": service.id,
-                "payment_method": "cash",
-                "period": "day",
-                "notes": f"concurrent-{index}",
-            },
-        )
-        assert res.status_code == 201, res.text
-        return res.json()["voucher_no"]
-
-    with ThreadPoolExecutor(max_workers=6) as pool:
-        voucher_numbers = list(pool.map(_submit_one, range(12)))
-
-    assert sorted(voucher_numbers) == list(range(13, 25))
-    seeded_db.expire_all()
-    next_voucher = seeded_db.get(AppSetting, "next_voucher_no")
-    assert next_voucher is not None
-    assert next_voucher.value == "25"
-
-
-def test_list_and_get_cases_with_filters(
-    client: TestClient,
-    seeded_db: Session,
-    reception_headers: dict[str, str],
-) -> None:
-    """GET /cases filters by period, payment_method, voucher_no, and search query."""
-    p1 = _create_patient(client, reception_headers, name="علي إبراهيم")
-    p2 = _create_patient(client, reception_headers, name="منى عادل")
-
-    c1 = client.post(
+    response = client.post(
         "/cases",
-        headers=reception_headers,
         json={
-            "patient_id": p1,
-            "service_name": "كشف عظام",
-            "amount_cents": 20000,
+            "patient_id": patient_id,
+            "doctor_name": "د. محمود",
+            "service_id": service_id,
+            "amount": 150.75,
             "payment_method": "cash",
-            "period": "day",
-            "doctor_name": "د. كريم",
+            "notes": "حالة أولى",
         },
-    ).json()
-    c2 = client.post(
-        "/cases",
         headers=reception_headers,
+    )
+
+    assert response.status_code == 201
+    body = response.json()
+    assert body["voucher_no"] == 13
+    assert body["patient_id"] == patient_id
+    assert body["patient_name"] == "أحمد علي"
+    assert body["service_name"] == "كشف باطنة"
+    assert body["amount_cents"] == 15075
+    assert body["amount"] == "150.75"
+    assert body["payment_method"] == "cash"
+    assert body["period"] == "night"
+    assert body["status"] == "active"
+    assert body["created_by"] > 0
+    assert body["created_at"]
+
+
+def test_second_case_gets_the_next_voucher(
+    client: TestClient, reception_headers, create_patient, set_voucher_counter
+) -> None:
+    """Voucher numbers run 13, then 14, without gaps."""
+    set_voucher_counter(13)
+    patient_id = create_patient()
+
+    first = client.post(
+        "/cases",
+        json={"patient_id": patient_id, "amount": 100, "payment_method": "cash"},
+        headers=reception_headers,
+    )
+    second = client.post(
+        "/cases",
+        json={"patient_id": patient_id, "amount": 100, "payment_method": "card"},
+        headers=reception_headers,
+    )
+
+    assert first.status_code == 201
+    assert second.status_code == 201
+    assert (first.json()["voucher_no"], second.json()["voucher_no"]) == (13, 14)
+
+
+def test_service_name_is_snapshotted(
+    client: TestClient,
+    reception_headers,
+    admin_headers,
+    create_patient,
+    create_service,
+    set_voucher_counter,
+) -> None:
+    """Renaming the service later does not rewrite an issued case."""
+    set_voucher_counter(13)
+    patient_id = create_patient()
+    service_id = create_service("كشف قديم")
+
+    created = client.post(
+        "/cases",
         json={
-            "patient_id": p2,
-            "service_name": "أشعة سينية",
-            "amount_cents": 30000,
-            "payment_method": "insurance",
-            "period": "night",
-            "doctor_name": "د. نادر",
+            "patient_id": patient_id,
+            "service_id": service_id,
+            "amount": 100,
+            "payment_method": "cash",
         },
+        headers=reception_headers,
+    )
+    client.patch(
+        f"/services/{service_id}", json={"name": "كشف جديد"}, headers=admin_headers
+    )
+    fetched = client.get(
+        f"/cases/{created.json()['id']}", headers=reception_headers
+    )
+
+    assert fetched.status_code == 200
+    assert fetched.json()["service_name"] == "كشف قديم"
+
+
+def test_amounts_must_be_positive_with_two_decimals(
+    client: TestClient, reception_headers, create_patient, set_voucher_counter
+) -> None:
+    """0, -5 and 12.345 are all rejected with 422."""
+    set_voucher_counter(13)
+    patient_id = create_patient()
+
+    for amount in (0, -5, 12.345):
+        response = client.post(
+            "/cases",
+            json={
+                "patient_id": patient_id,
+                "amount": amount,
+                "payment_method": "cash",
+            },
+            headers=reception_headers,
+        )
+        assert response.status_code == 422, (amount, response.text)
+
+
+def test_unknown_patient_returns_422(
+    client: TestClient, reception_headers, set_voucher_counter
+) -> None:
+    """A patient_id that does not exist is a validation error, not a server error."""
+    set_voucher_counter(13)
+
+    response = client.post(
+        "/cases",
+        json={"patient_id": 9999, "amount": 100, "payment_method": "cash"},
+        headers=reception_headers,
+    )
+
+    assert response.status_code == 422
+    assert response.json()["detail"][0]["loc"] == ["body", "patient_id"]
+
+
+def test_unknown_service_returns_422(
+    client: TestClient, reception_headers, create_patient, set_voucher_counter
+) -> None:
+    """A service_id that does not exist is a validation error too."""
+    set_voucher_counter(13)
+    patient_id = create_patient()
+
+    response = client.post(
+        "/cases",
+        json={
+            "patient_id": patient_id,
+            "service_id": 9999,
+            "amount": 100,
+            "payment_method": "cash",
+        },
+        headers=reception_headers,
+    )
+
+    assert response.status_code == 422
+    assert response.json()["detail"][0]["loc"] == ["body", "service_id"]
+
+
+def test_unknown_payment_method_returns_422(
+    client: TestClient, reception_headers, create_patient, set_voucher_counter
+) -> None:
+    """Only cash, card, bank_transfer and insurance are accepted."""
+    set_voucher_counter(13)
+    patient_id = create_patient()
+
+    response = client.post(
+        "/cases",
+        json={"patient_id": patient_id, "amount": 100, "payment_method": "cheque"},
+        headers=reception_headers,
+    )
+
+    assert response.status_code == 422
+
+
+def test_case_creation_requires_authentication(client: TestClient) -> None:
+    """Without a token the endpoint answers 401."""
+    response = client.post(
+        "/cases",
+        json={"patient_id": 1, "amount": 100, "payment_method": "cash"},
+    )
+
+    assert response.status_code == 401
+
+
+def test_missing_voucher_counter_returns_a_clear_error(
+    client: TestClient, reception_headers, create_patient
+) -> None:
+    """A database without the counter row refuses to guess a voucher number."""
+    patient_id = create_patient()
+
+    response = client.post(
+        "/cases",
+        json={"patient_id": patient_id, "amount": 100, "payment_method": "cash"},
+        headers=reception_headers,
+    )
+
+    assert response.status_code == 500
+    assert "next_voucher_no" in response.json()["detail"]
+
+
+def test_list_filters_by_local_day(
+    client: TestClient,
+    reception_headers,
+    create_patient,
+    create_user,
+    session_factory,
+) -> None:
+    """Only cases created inside the local calendar day are returned."""
+    patient_id = create_patient("مريض اليوم")
+    user_id = create_user("dataentry", role="reception")
+    inside = _insert_case(
+        session_factory,
+        patient_id,
+        user_id,
+        21,
+        datetime(2026, 1, 15, 10, 0, tzinfo=timezone.utc),
+    )
+    outside = _insert_case(
+        session_factory,
+        patient_id,
+        user_id,
+        22,
+        datetime(2026, 1, 16, 10, 0, tzinfo=timezone.utc),
+    )
+
+    response = client.get(
+        "/cases", params={"date": date(2026, 1, 15).isoformat()}, headers=reception_headers
+    )
+
+    assert response.status_code == 200
+    ids = [item["id"] for item in response.json()["items"]]
+    assert ids == [inside]
+    assert outside not in ids
+
+
+def test_list_filters_by_status(
+    client: TestClient,
+    reception_headers,
+    create_patient,
+    create_user,
+    session_factory,
+) -> None:
+    """status=void returns only voided cases."""
+    patient_id = create_patient()
+    user_id = create_user("dataentry", role="reception")
+    _insert_case(
+        session_factory, patient_id, user_id, 21,
+        datetime(2026, 1, 15, 10, 0, tzinfo=timezone.utc),
+    )
+    void_id = _insert_case(
+        session_factory, patient_id, user_id, 22,
+        datetime(2026, 1, 15, 11, 0, tzinfo=timezone.utc), status="void",
+    )
+
+    response = client.get(
+        "/cases", params={"status": "void"}, headers=reception_headers
+    )
+
+    assert response.status_code == 200
+    assert [item["id"] for item in response.json()["items"]] == [void_id]
+
+
+def test_list_searches_by_voucher_number_and_patient_name(
+    client: TestClient,
+    reception_headers,
+    create_patient,
+    create_user,
+    session_factory,
+) -> None:
+    """q matches either the voucher number or part of the patient name."""
+    first_patient = create_patient("منى سمير")
+    second_patient = create_patient("Ahmed Ali")
+    user_id = create_user("dataentry", role="reception")
+    first_id = _insert_case(
+        session_factory, first_patient, user_id, 21,
+        datetime(2026, 1, 15, 10, 0, tzinfo=timezone.utc),
+    )
+    _insert_case(
+        session_factory, second_patient, user_id, 22,
+        datetime(2026, 1, 15, 11, 0, tzinfo=timezone.utc),
+    )
+
+    by_voucher = client.get("/cases", params={"q": "21"}, headers=reception_headers)
+    by_name = client.get("/cases", params={"q": "ahmed"}, headers=reception_headers)
+
+    assert [item["id"] for item in by_voucher.json()["items"]] == [first_id]
+    assert [item["patient_name"] for item in by_name.json()["items"]] == ["Ahmed Ali"]
+
+
+def test_list_is_newest_first_and_paginated(
+    client: TestClient,
+    reception_headers,
+    create_patient,
+    create_user,
+    session_factory,
+) -> None:
+    """Cases come back newest first, and size/page slice the result."""
+    patient_id = create_patient()
+    user_id = create_user("dataentry", role="reception")
+    older = _insert_case(
+        session_factory, patient_id, user_id, 21,
+        datetime(2026, 1, 15, 9, 0, tzinfo=timezone.utc),
+    )
+    newer = _insert_case(
+        session_factory, patient_id, user_id, 22,
+        datetime(2026, 1, 15, 12, 0, tzinfo=timezone.utc),
+    )
+
+    page_one = client.get(
+        "/cases", params={"page": 1, "size": 1}, headers=reception_headers
+    ).json()
+    page_two = client.get(
+        "/cases", params={"page": 2, "size": 1}, headers=reception_headers
     ).json()
 
-    by_period = client.get("/cases?period=night", headers=reception_headers).json()
-    assert [c["id"] for c in by_period] == [c2["id"]]
+    assert [item["id"] for item in page_one["items"]] == [newer]
+    assert [item["id"] for item in page_two["items"]] == [older]
+    assert page_one["total"] == 2
 
-    by_voucher = client.get(
-        f"/cases?voucher_no={c1['voucher_no']}", headers=reception_headers
+
+def test_page_size_above_one_hundred_is_rejected(
+    client: TestClient, reception_headers
+) -> None:
+    """size=101 fails validation."""
+    response = client.get("/cases", params={"size": 101}, headers=reception_headers)
+
+    assert response.status_code == 422
+
+
+def test_get_case_returns_the_voucher(
+    client: TestClient, reception_headers, create_patient, set_voucher_counter
+) -> None:
+    """GET /cases/{id} returns the stored case with its voucher number."""
+    set_voucher_counter(13)
+    patient_id = create_patient("سلمى فؤاد")
+    created = client.post(
+        "/cases",
+        json={"patient_id": patient_id, "amount": 250, "payment_method": "insurance"},
+        headers=reception_headers,
     ).json()
-    assert [c["id"] for c in by_voucher] == [c1["id"]]
 
-    by_query = client.get("/cases?q=منى", headers=reception_headers).json()
-    assert [c["id"] for c in by_query] == [c2["id"]]
+    response = client.get(f"/cases/{created['id']}", headers=reception_headers)
 
-    detail = client.get(f"/cases/{c1['id']}", headers=reception_headers)
-    assert detail.status_code == 200
-    assert detail.json()["voucher_no"] == c1["voucher_no"]
-
-    assert client.get("/cases/999999", headers=reception_headers).status_code == 404
+    assert response.status_code == 200
+    assert response.json()["voucher_no"] == 13
+    assert response.json()["patient_name"] == "سلمى فؤاد"
 
 
-def test_resolve_current_period_boundaries() -> None:
-    """Hospital shift period resolves day for 08:00-19:59 and night otherwise."""
-    # UTC+2 (Africa/Cairo): 06:00 UTC == 08:00 Cairo (day), 18:00 UTC == 20:00 Cairo (night)
-    assert (
-        resolve_current_period(datetime(2026, 12, 20, 6, 0, tzinfo=timezone.utc))
-        == "day"
+def test_get_missing_case_returns_404(client: TestClient, reception_headers) -> None:
+    """An id that does not exist answers 404."""
+    response = client.get("/cases/9999", headers=reception_headers)
+
+    assert response.status_code == 404
+
+
+def test_twenty_concurrent_cases_get_twenty_distinct_vouchers(
+    client: TestClient,
+    reception_headers,
+    admin_headers,
+    set_voucher_counter,
+) -> None:
+    """Twenty simultaneous registrations produce 13..32 with no duplicate or gap."""
+    set_voucher_counter(13)
+    patient = client.post(
+        "/patients", json={"full_name": "مريض التزامن"}, headers=admin_headers
+    ).json()
+    service = client.post(
+        "/services",
+        json={"name": "خدمة التزامن", "day_price_cents": 5000},
+        headers=admin_headers,
+    ).json()
+
+    payload = {
+        "patient_id": patient["id"],
+        "service_id": service["id"],
+        "amount": 50,
+        "payment_method": "cash",
+    }
+    statuses: list[int] = []
+    voucher_numbers: list[int] = []
+    errors: list[str] = []
+    lock = threading.Lock()
+
+    def register_case() -> None:
+        try:
+            response = client.post("/cases", json=payload, headers=reception_headers)
+        except Exception as exc:  # noqa: BLE001 - collected and asserted below
+            with lock:
+                errors.append(repr(exc))
+            return
+        with lock:
+            statuses.append(response.status_code)
+            if response.status_code == 201:
+                voucher_numbers.append(response.json()["voucher_no"])
+            else:
+                errors.append(response.text)
+
+    threads = [threading.Thread(target=register_case) for _ in range(20)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=60)
+
+    assert errors == []
+    assert statuses == [201] * 20
+    assert sorted(voucher_numbers) == list(range(13, 33))
+
+
+def test_duplicate_voucher_number_is_retried_once(
+    client: TestClient,
+    reception_headers,
+    create_patient,
+    create_user,
+    set_voucher_counter,
+    session_factory,
+    monkeypatch,
+) -> None:
+    """A voucher collision is retried once with the next number, then succeeds."""
+    set_voucher_counter(13)
+    patient_id = create_patient()
+    user_id = create_user("dataentry", role="reception")
+    _insert_case(
+        session_factory, patient_id, user_id, 13,
+        datetime(2026, 1, 15, 10, 0, tzinfo=timezone.utc),
     )
-    assert (
-        resolve_current_period(datetime(2026, 12, 20, 17, 59, tzinfo=timezone.utc))
-        == "day"
+
+    allocated = iter([13, 14])
+    monkeypatch.setattr(
+        "app.routers.cases.allocate_voucher_no", lambda _db: next(allocated)
     )
-    assert (
-        resolve_current_period(datetime(2026, 12, 20, 18, 0, tzinfo=timezone.utc))
-        == "night"
+
+    response = client.post(
+        "/cases",
+        json={"patient_id": patient_id, "amount": 100, "payment_method": "cash"},
+        headers=reception_headers,
     )
-    assert (
-        resolve_current_period(datetime(2026, 12, 20, 5, 59, tzinfo=timezone.utc))
-        == "night"
-    )
+
+    assert response.status_code == 201
+    assert response.json()["voucher_no"] == 14
