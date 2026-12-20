@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 
 import app.database as database
 import app.models  # noqa: F401 - ensure ORM models are registered on Base.metadata
+from app.routers import auth, cases, patients, services, users
 from app.schemas import HealthResponse
 
 logger = logging.getLogger(__name__)
@@ -29,6 +30,12 @@ app = FastAPI(
     description="Hospital reception paid-case and receipt voucher API.",
     lifespan=lifespan,
 )
+
+app.include_router(auth.router)
+app.include_router(users.router)
+app.include_router(patients.router)
+app.include_router(services.router)
+app.include_router(cases.router)
 
 
 @app.exception_handler(Exception)

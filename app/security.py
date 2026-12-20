@@ -1,9 +1,15 @@
-"""Password hashing utilities using PBKDF2-HMAC-SHA256."""
+"""Password hashing and JWT access token utilities."""
 
 import base64
+from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
 import os
+from typing import Any
+
+import jwt
+
+from app.config import settings
 
 PBKDF2_ITERATIONS = 260_000
 SALT_BYTES = 16
@@ -42,3 +48,37 @@ def verify_password(password: str, stored_hash: str) -> bool:
         iterations,
     )
     return hmac.compare_digest(actual_digest, expected_digest)
+
+
+def create_access_token(
+    subject: str | int,
+    role: str,
+    expires_delta: timedelta | None = None,
+) -> str:
+    """Create a signed JWT access token for the given user subject and role."""
+    now = datetime.now(timezone.utc)
+    expire = now + (
+        expires_delta
+        if expires_delta is not None
+        else timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
+    )
+    payload: dict[str, Any] = {
+        "sub": str(subject),
+        "role": role,
+        "iat": int(now.timestamp()),
+        "exp": int(expire.timestamp()),
+    }
+    return jwt.encode(
+        payload,
+        settings.JWT_SECRET,
+        algorithm=settings.JWT_ALGORITHM,
+    )
+
+
+def decode_access_token(token: str) -> dict[str, Any]:
+    """Decode and validate a JWT access token, raising PyJWTError on failure."""
+    return jwt.decode(
+        token,
+        settings.JWT_SECRET,
+        algorithms=[settings.JWT_ALGORITHM],
+    )
